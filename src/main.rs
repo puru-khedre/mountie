@@ -1,3 +1,4 @@
+mod agent;
 mod auth;
 mod cli;
 mod config;
@@ -54,6 +55,11 @@ enum Cmd {
     Test { name: String },
     /// Check macFUSE, sshfs and authentication setup
     Doctor,
+    /// Background agent: idle disconnect and auto-reconnect
+    Agent {
+        #[command(subcommand)]
+        action: AgentCmd,
+    },
     /// Show recent activity
     Log {
         #[arg(short, default_value_t = 30)]
@@ -63,6 +69,18 @@ enum Cmd {
     Up,
     /// Import SFTP sites from FileZilla (sitemanager.xml)
     Import { path: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Install and start the launchd agent (runs at login)
+    Install,
+    /// Stop and remove the agent
+    Uninstall,
+    /// Is the agent running?
+    Status,
+    /// Run the agent loop in the foreground (used by launchd)
+    Run,
 }
 
 /// ssh calls this binary as SSH_ASKPASS to fetch a key passphrase from Keychain.
@@ -115,6 +133,12 @@ fn run() -> Result<()> {
         Some(Cmd::Open { name }) => cli::open(&store, &name),
         Some(Cmd::Test { name }) => cli::test(&store, &name),
         Some(Cmd::Doctor) => cli::doctor(&store),
+        Some(Cmd::Agent { action }) => match action {
+            AgentCmd::Install => agent::install(&store),
+            AgentCmd::Uninstall => agent::uninstall(),
+            AgentCmd::Status => agent::status(),
+            AgentCmd::Run => agent::run(),
+        },
         Some(Cmd::Log { n }) => cli::log(&store, n),
         Some(Cmd::Up) => cli::up(&store),
         Some(Cmd::Import { path }) => import::run(&mut store, path),
