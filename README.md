@@ -10,6 +10,10 @@ brew install --cask macfuse            # approve in System Settings > Privacy & 
 brew install gromgit/fuse/sshfs-mac
 ```
 
+On macOS 26 or newer, also enable macFUSE in System Settings > General >
+Login Items & Extensions > File System Extensions (Mountie then uses macFUSE's
+FSKit backend automatically).
+
 Run `mountie doctor` to verify.
 
 ## Install
@@ -30,7 +34,27 @@ mountie open prod          # reveal in Finder
 mountie disconnect prod    # or: mountie disconnect --all
 mountie edit prod | rm prod | test prod
 mountie import             # from FileZilla's sitemanager.xml
+mountie up                 # reconnect what was active before a restart/crash
+mountie log                # recent connect/disconnect activity
+mountie agent install      # optional background agent (see below)
 ```
+
+## Background agent (optional)
+
+`mountie agent install` starts a small launchd agent at login. Per connection
+(set in `mountie edit`):
+
+- **Idle minutes:** disconnects when there is no network activity and no open files.
+- **Auto-reconnect:** remounts if the mount goes stale or disappears (asks Touch ID;
+  never trusts a new host key on its own, gives up after 3 tries).
+
+`mountie agent status | uninstall` to check or remove it.
+
+## Jump host / bastion
+
+Set a jump host like `user@bastion:22` on a connection. The bastion hop uses your
+ssh-agent / `~/.ssh/config`, so load its key with `ssh-add` first. Both the bastion
+and the target host keys are pinned on first connect.
 
 Mounts are independent background `sshfs` processes: closing Mountie does not disconnect.
 They do not survive a Mac restart (OS limitation).
