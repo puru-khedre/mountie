@@ -45,16 +45,16 @@ mountie agent install      # optional background agent (see below)
 (set in `mountie edit`):
 
 - **Idle minutes:** disconnects when there is no network activity and no open files.
-- **Auto-reconnect:** remounts if the mount goes stale or disappears (asks Touch ID;
-  never trusts a new host key on its own, gives up after 3 tries).
+- **Auto-reconnect:** remounts if the mount goes stale or disappears (never trusts a new host key on its own). After 3 failed tries it pauses 5 minutes,
+  and it retries fresh after the Mac wakes from sleep.
 
 `mountie agent status | uninstall` to check or remove it.
 
 ## Jump host / bastion
 
-Set a jump host like `user@bastion:22` on a connection. The bastion hop uses your
-ssh-agent / `~/.ssh/config`, so load its key with `ssh-add` first. Both the bastion
-and the target host keys are pinned on first connect.
+Set a jump host like `user@bastion:22` on a connection. With key auth, the bastion hop
+uses the same key as the connection. With password auth it uses your ssh-agent or
+`~/.ssh/config`. Both the bastion and the target host keys are pinned on first connect.
 
 Mounts are independent background `sshfs` processes: closing Mountie does not disconnect.
 They do not survive a Mac restart (OS limitation).

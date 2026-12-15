@@ -160,6 +160,23 @@ fn is_known(host: &str, port: u16) -> bool {
         .unwrap_or(false)
 }
 
+/// ssh option that routes through the bastion. With key auth the bastion hop uses the
+/// connection's own key (ProxyJump can't pass it); otherwise ssh-agent / ~/.ssh/config.
+pub fn jump_option(c: &Connection, jump: &str) -> String {
+    match (&c.auth, &c.key_path) {
+        (AuthKind::Key, Some(k)) => {
+            let (host, port) = parse_jump(jump);
+            let user = jump.rsplit_once('@').map(|x| x.0).unwrap_or(&c.user);
+            let key = expand_tilde(k);
+            format!(
+                "ProxyCommand=/usr/bin/ssh -i '{}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -W %h:%p -p {} {}@{}",
+                key.display(), port, user, host
+            )
+        }
+        _ => format!("ProxyJump={jump}"),
+    }
+}
+
 /// "user@host:port" -> (host, port)
 pub fn parse_jump(j: &str) -> (String, u16) {
     let hp = j.rsplit_once('@').map(|x| x.1).unwrap_or(j);
@@ -175,9 +192,9 @@ fn scan_via_jump(c: &Connection, jump: &str, tmp_dir: &Path) -> Option<(String, 
     let tmp = tmp_dir.join(format!("kh-scan-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let _ = Command::new("/usr/bin/ssh")
-        .args(["-o", &format!("ProxyJump={jump}")])
+        .args(["-o", &jump_option(c, jump)])
         .args(["-o", &format!("UserKnownHostsFile={}", tmp.display())])
-        .args(["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args(["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
         .args(["-o", "PreferredAuthentications=none"])
         .args(["-p", &c.port.to_string(), &format!("{}@{}", c.user, c.host), "true"])
         .stdout(Stdio::null())
@@ -290,7 +307,7 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, fskit: bool) -
         opts.push("ro".into());
     }
     if let Some(j) = &c.jump_host {
-        opts.push(format!("ProxyJump={j}"));
+        opts.push(jump_option(c, j));
     }
     match c.auth {
         AuthKind::Password => {
@@ -470,7 +487,7 @@ mod tests {
         let mut c = conn(AuthKind::Key);
         c.jump_host = Some("me@bastion:2200".into());
         let a = build_sshfs_args(&c, Path::new("/m"), Mode::Ro).join(" ");
-        assert!(a.contains("ProxyJump=me@bastion:2200"));
+        assert!(a.contains("-W %h:%p -p 2200 me@bastion"));
     }
 
     #[test]

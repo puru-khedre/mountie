@@ -119,16 +119,32 @@ struct Track {
     last_bytes: Option<u64>,
     last_busy: Option<Instant>,
     tries: u32,
+    gave_up: Option<Instant>,
 }
 
 pub fn run() -> Result<()> {
     let tick = std::env::var("MOUNTIE_AGENT_INTERVAL").ok().and_then(|s| s.parse().ok()).unwrap_or(30u64);
     let mut tracks: HashMap<String, Track> = HashMap::new();
     println!("mountie agent started (tick {tick}s)");
+    let mut last = std::time::SystemTime::now();
     loop {
+        // A big gap between ticks means the Mac slept. Give the network a moment
+        // to come back, then start reconnect attempts fresh.
+        let gap = last.elapsed().unwrap_or_default();
+        if gap > Duration::from_secs(tick * 3 + 10) {
+            std::thread::sleep(Duration::from_secs(10));
+            for t in tracks.values_mut() {
+                t.tries = 0;
+                t.gave_up = None;
+            }
+            if let Ok(store) = Store::load() {
+                mount::log_event(&store, "agent: woke from sleep, checking mounts");
+            }
+        }
         if let Ok(store) = Store::load() {
             step(&store, &mut tracks);
         }
+        last = std::time::SystemTime::now();
         std::thread::sleep(Duration::from_secs(tick));
     }
 }
@@ -151,7 +167,19 @@ fn step(store: &Store, tracks: &mut HashMap<String, Track>) {
                 t.last_busy = None;
                 let was_active = wanted.iter().find(|a| a.name == c.name);
                 let Some(a) = was_active else { t.tries = 0; continue };
-                if !c.auto_reconnect || t.tries >= MAX_RECONNECT_TRIES {
+                if !c.auto_reconnect {
+                    continue;
+                }
+                if t.tries >= MAX_RECONNECT_TRIES {
+                    // Give up for a while (e.g. Wi-Fi down), then try again.
+                    match t.gave_up {
+                        None => t.gave_up = Some(Instant::now()),
+                        Some(at) if at.elapsed() > Duration::from_secs(300) => {
+                            t.tries = 0;
+                            t.gave_up = None;
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 t.tries += 1;
