@@ -1,6 +1,7 @@
 mod auth;
 mod cli;
 mod config;
+mod import;
 mod mount;
 mod secrets;
 mod tui;
@@ -52,6 +53,8 @@ enum Cmd {
     Test { name: String },
     /// Check macFUSE, sshfs and authentication setup
     Doctor,
+    /// Import SFTP sites from FileZilla (sitemanager.xml)
+    Import { path: Option<String> },
 }
 
 /// ssh calls this binary as SSH_ASKPASS to fetch a key passphrase from Keychain.
@@ -104,5 +107,6 @@ fn run() -> Result<()> {
         Some(Cmd::Open { name }) => cli::open(&store, &name),
         Some(Cmd::Test { name }) => cli::test(&store, &name),
         Some(Cmd::Doctor) => cli::doctor(&store),
+        Some(Cmd::Import { path }) => import::run(&mut store, path),
     }
 }
