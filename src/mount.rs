@@ -1,0 +1,306 @@
+//! sshfs engine: connect, disconnect and status. Each mount is an independent
+//! background sshfs process, so Mountie itself never needs to keep running.
+
+use crate::auth;
+use crate::config::{AuthKind, Connection, Mode, Store, expand_tilde};
+use crate::secrets::{self, Kind};
+use anyhow::{Context, Result, bail};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Idle,
+    Mounted,
+    /// In the mount table but not responding (server gone, network drop).
+    Stale,
+}
+
+pub fn find_sshfs() -> Option<PathBuf> {
+    for p in ["/opt/homebrew/bin/sshfs", "/usr/local/bin/sshfs"] {
+        if Path::new(p).exists() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let out = Command::new("/usr/bin/which").arg("sshfs").output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// Mount points currently in the system mount table.
+pub fn mounted_paths() -> Vec<String> {
+    let Ok(out) = Command::new("/sbin/mount").output() else {
+        return vec![];
+    };
+    parse_mount_table(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_mount_table(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let (_, rest) = l.split_once(" on ")?;
+            let (path, _) = rest.rsplit_once(" (")?;
+            Some(path.to_string())
+        })
+        .collect()
+}
+
+pub fn state_of(store: &Store, name: &str, table: &[String]) -> State {
+    let mp = store.paths.mount_point(name);
+    let mp_s = mp.to_string_lossy().to_string();
+    if !table.iter().any(|p| *p == mp_s) {
+        return State::Idle;
+    }
+    // Responsive check with a timeout so a dead mount cannot hang the UI.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::read_dir(&mp).is_ok());
+    });
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(true) => State::Mounted,
+        _ => State::Stale,
+    }
+}
+
+pub fn log_event(store: &Store, msg: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(store.paths.log_file())
+    {
+        let ts = Command::new("/bin/date")
+            .arg("+%Y-%m-%d %H:%M:%S")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let _ = writeln!(f, "{ts} {msg}");
+    }
+}
+
+/// SHA256 fingerprints of the host's keys, or None if the host can't be reached.
+fn scan_fingerprints(host: &str, port: u16) -> Option<(String, String)> {
+    let scan = Command::new("/usr/bin/ssh-keyscan")
+        .args(["-T", "10", "-p", &port.to_string(), "-t", "ed25519,ecdsa,rsa", host])
+        .output()
+        .ok()?;
+    let keys = String::from_utf8_lossy(&scan.stdout).to_string();
+    if keys.trim().is_empty() {
+        return None;
+    }
+    let mut child = Command::new("/usr/bin/ssh-keygen")
+        .args(["-lf", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(keys.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    Some((keys, String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+fn host_pattern(host: &str, port: u16) -> String {
+    if port == 22 { host.to_string() } else { format!("[{host}]:{port}") }
+}
+
+fn is_known(host: &str, port: u16) -> bool {
+    Command::new("/usr/bin/ssh-keygen")
+        .args(["-F", &host_pattern(host, port)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// First-connect trust-on-first-use with explicit fingerprint confirmation.
+/// After this, sshfs runs with StrictHostKeyChecking=yes, so a changed key blocks.
+pub fn ensure_host_trusted(c: &Connection, confirm: &dyn Fn(&str) -> bool) -> Result<()> {
+    if is_known(&c.host, c.port) {
+        return Ok(());
+    }
+    let (keys, fps) = scan_fingerprints(&c.host, c.port)
+        .with_context(|| format!("cannot reach {}:{} to read its host key", c.host, c.port))?;
+    let prompt = format!(
+        "First connection to {}:{}. Server fingerprints:\n{}\nVerify with your server admin.",
+        c.host, c.port, fps
+    );
+    if !confirm(&prompt) {
+        bail!("host key not trusted; aborted");
+    }
+    let kh = dirs::home_dir().context("no home dir")?.join(".ssh/known_hosts");
+    std::fs::create_dir_all(kh.parent().unwrap())?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(kh)?;
+    f.write_all(keys.as_bytes())?;
+    Ok(())
+}
+
+pub struct ConnectOpts {
+    pub mode: Mode,
+}
+
+pub fn build_sshfs_args(c: &Connection, mount_point: &Path, mode: Mode) -> Vec<String> {
+    let mut opts = vec![
+        format!("volname={}", c.name),
+        "reconnect".into(),
+        "ServerAliveInterval=15".into(),
+        "ServerAliveCountMax=3".into(),
+        "ConnectTimeout=15".into(),
+        "StrictHostKeyChecking=yes".into(),
+        "noappledouble".into(),
+        "noapplexattr".into(),
+    ];
+    if mode == Mode::Ro {
+        opts.push("ro".into());
+    }
+    match c.auth {
+        AuthKind::Password => {
+            opts.push("password_stdin".into());
+            opts.push("PreferredAuthentications=password,keyboard-interactive".into());
+        }
+        AuthKind::Key => {
+            if let Some(k) = &c.key_path {
+                opts.push(format!("IdentityFile={}", expand_tilde(k).display()));
+            }
+            opts.push("IdentitiesOnly=yes".into());
+            opts.push("PasswordAuthentication=no".into());
+        }
+    }
+    vec![
+        format!("{}@{}:{}", c.user, c.host, c.remote_dir),
+        mount_point.display().to_string(),
+        "-p".into(),
+        c.port.to_string(),
+        "-o".into(),
+        opts.join(","),
+    ]
+}
+
+pub fn connect(
+    store: &Store,
+    c: &Connection,
+    opts: ConnectOpts,
+    confirm: &dyn Fn(&str) -> bool,
+) -> Result<PathBuf> {
+    let sshfs = find_sshfs().context("sshfs not found. Run `mountie doctor` for setup help")?;
+    let table = mounted_paths();
+    match state_of(store, &c.name, &table) {
+        State::Mounted => bail!("'{}' is already connected", c.name),
+        State::Stale => bail!("'{}' has a stale mount. Run `mountie disconnect {}` first", c.name, c.name),
+        State::Idle => {}
+    }
+
+    auth::authenticate(&format!("Mountie wants to connect to {} ({})", c.name, c.host))?;
+    ensure_host_trusted(c, confirm)?;
+
+    let mp = store.ensure_mount_point(&c.name)?;
+    let args = build_sshfs_args(c, &mp, opts.mode);
+
+    let mut cmd = Command::new(sshfs);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut pw = None;
+    match c.auth {
+        AuthKind::Password => {
+            pw = secrets::load(&c.name, Kind::Password)?;
+            if pw.is_none() {
+                bail!("no saved password for '{}'. Run `mountie edit {}`", c.name, c.name);
+            }
+        }
+        AuthKind::Key => {
+            if let Some(_p) = secrets::load(&c.name, Kind::Passphrase)? {
+                // ssh calls back into this binary to fetch the passphrase from Keychain.
+                cmd.env("SSH_ASKPASS", std::env::current_exe()?)
+                    .env("SSH_ASKPASS_REQUIRE", "force")
+                    .env("MOUNTIE_ASKPASS_FOR", &c.name);
+            }
+        }
+    }
+
+    let mut child = cmd.spawn().context("failed to start sshfs")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(p) = &pw {
+            let _ = stdin.write_all(p.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        store.remove_mount_point_if_empty(&c.name);
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("sshfs failed: {}", err.trim());
+    }
+    log_event(store, &format!("connect {} mode={}", c.name, opts.mode.label()));
+    Ok(mp)
+}
+
+pub fn disconnect(store: &Store, name: &str) -> Result<()> {
+    let mp = store.paths.mount_point(name);
+    let table = mounted_paths();
+    if !table.iter().any(|p| *p == mp.to_string_lossy()) {
+        bail!("'{name}' is not connected");
+    }
+    let ok = Command::new("/sbin/umount").arg(&mp).status()?.success();
+    if !ok {
+        let forced = Command::new("/usr/sbin/diskutil")
+            .args(["unmount", "force"])
+            .arg(&mp)
+            .status()?
+            .success();
+        if !forced {
+            bail!("could not unmount {}. Close files using it and retry", mp.display());
+        }
+    }
+    store.remove_mount_point_if_empty(name);
+    log_event(store, &format!("disconnect {name}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(auth: AuthKind) -> Connection {
+        Connection {
+            name: "prod".into(),
+            host: "h.example.com".into(),
+            user: "u".into(),
+            port: 2222,
+            auth,
+            key_path: Some("~/.ssh/id".into()),
+            remote_dir: "/srv".into(),
+            default_mode: Mode::Ro,
+            tag: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn parses_mount_table() {
+        let t = "u@h:/srv on /Users/x/Mountie/prod (macfuse, nodev, nosuid, synchronous, mounted by x)\n/dev/disk3s1 on / (apfs, local)";
+        let p = parse_mount_table(t);
+        assert_eq!(p, vec!["/Users/x/Mountie/prod", "/"]);
+    }
+
+    #[test]
+    fn readonly_flag_and_password_never_in_args() {
+        let a = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Ro).join(" ");
+        assert!(a.contains(",ro,") || a.contains(",ro "));
+        assert!(a.contains("password_stdin"));
+        assert!(a.contains("-p 2222"));
+        let rw = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Rw).join(" ");
+        assert!(!rw.split(&[',', ' '][..]).any(|t| t == "ro"));
+    }
+
+    #[test]
+    fn key_auth_disables_password() {
+        let a = build_sshfs_args(&conn(AuthKind::Key), Path::new("/m"), Mode::Ro).join(" ");
+        assert!(a.contains("PasswordAuthentication=no"));
+        assert!(a.contains("IdentitiesOnly=yes"));
+    }
+}
