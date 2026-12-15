@@ -65,6 +65,51 @@ pub fn state_of(store: &Store, name: &str, table: &[String]) -> State {
     }
 }
 
+fn process_list() -> Vec<(u32, String)> {
+    let Ok(out) = Command::new("/bin/ps").args(["-axo", "pid=,command="]).output() else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pid, cmd) = l.split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, cmd.trim().to_string()))
+        })
+        .collect()
+}
+
+/// sshfs processes serving this mount point.
+pub fn sshfs_pids(mount_point: &str) -> Vec<u32> {
+    process_list()
+        .into_iter()
+        .filter(|(_, c)| c.contains("sshfs") && c.contains(mount_point))
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// True if any user process (other than sshfs itself) has a file open on this mount.
+pub fn has_open_files(mount_point: &str) -> bool {
+    let Ok(out) = Command::new("/usr/sbin/lsof").args(["-F", "c", "+f", "--", mount_point]).output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix('c'))
+        .any(|cmd| !matches!(cmd, "sshfs" | "ssh" | "mountie" | "mount_macfuse"))
+}
+
+/// ssh transport processes for this connection (they are orphaned from sshfs).
+pub fn ssh_pids(c: &Connection) -> Vec<u32> {
+    let target = format!("{}@{}", c.user, c.host);
+    let port = format!("-oPort={}", c.port);
+    process_list()
+        .into_iter()
+        .filter(|(_, cmd)| cmd.starts_with("ssh ") && cmd.contains(&target) && cmd.contains(&port))
+        .map(|(p, _)| p)
+        .collect()
+}
+
 pub fn log_event(store: &Store, msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -285,6 +330,11 @@ pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
         if !forced {
             bail!("could not unmount {}. Close files using it and retry", mp.display());
         }
+    }
+    // A hung sshfs can outlive the unmount; make sure nothing is left behind.
+    for pid in sshfs_pids(&mp.to_string_lossy()) {
+        let _ = Command::new("/bin/kill").args(["-CONT", &pid.to_string()]).status();
+        let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
     }
     store.remove_mount_point_if_empty(name);
     log_event(store, &format!("{why} {name}"));

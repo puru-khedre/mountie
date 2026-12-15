@@ -84,22 +84,14 @@ pub fn status() -> Result<()> {
 
 // ---------- activity ----------
 
-/// (sshfs pid, its ssh child pids) for a mount point.
-fn find_pids(mount_point: &str) -> Option<Vec<u32>> {
-    let out = Command::new("/bin/ps").args(["-axo", "pid=,ppid=,command="]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let rows: Vec<(u32, u32, String)> = text
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.trim_start().splitn(3, char::is_whitespace);
-            let pid = it.next()?.parse().ok()?;
-            let ppid = it.next()?.trim().parse().ok()?;
-            Some((pid, ppid, it.next()?.trim().to_string()))
-        })
-        .collect();
-    let sshfs = rows.iter().find(|(_, _, c)| c.contains("sshfs") && c.contains(mount_point))?.0;
-    let mut pids = vec![sshfs];
-    pids.extend(rows.iter().filter(|(_, pp, _)| *pp == sshfs).map(|r| r.0));
+/// pids whose traffic represents this mount: its sshfs plus the (orphaned) ssh
+/// process carrying its sftp session, matched by user@host and port.
+fn find_pids(c: &Connection, mount_point: &str) -> Option<Vec<u32>> {
+    let mut pids = mount::sshfs_pids(mount_point);
+    if pids.is_empty() {
+        return None;
+    }
+    pids.extend(mount::ssh_pids(c));
     Some(pids)
 }
 
@@ -182,7 +174,13 @@ fn step(store: &Store, tracks: &mut HashMap<String, Track>) {
 
 fn check_idle(store: &Store, c: &Connection, mins: u32, t: &mut Track) {
     let mp = store.paths.mount_point(&c.name).to_string_lossy().to_string();
-    let Some(pids) = find_pids(&mp) else { return };
+    // Files open on the mount (editors, players, running copies) mean it is in use,
+    // even if reads are served from cache and no network traffic shows up.
+    if mount::has_open_files(&mp) {
+        t.last_busy = Some(Instant::now());
+        return;
+    }
+    let Some(pids) = find_pids(c, &mp) else { return };
     let Some(bytes) = total_bytes(&pids) else { return };
     let now = Instant::now();
     let busy = match t.last_bytes {
