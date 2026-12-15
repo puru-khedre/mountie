@@ -143,7 +143,22 @@ pub struct ConnectOpts {
     pub authed: bool,
 }
 
+/// macOS 26+ has no kernel extensions; macFUSE must use its FSKit backend.
+pub fn needs_fskit() -> bool {
+    Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().split('.').next().and_then(|m| m.parse::<u32>().ok()))
+        .map(|major| major >= 26)
+        .unwrap_or(false)
+}
+
 pub fn build_sshfs_args(c: &Connection, mount_point: &Path, mode: Mode) -> Vec<String> {
+    build_args(c, mount_point, mode, needs_fskit())
+}
+
+pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, fskit: bool) -> Vec<String> {
     let mut opts = vec![
         format!("volname={}", c.name),
         "reconnect".into(),
@@ -154,6 +169,9 @@ pub fn build_sshfs_args(c: &Connection, mount_point: &Path, mode: Mode) -> Vec<S
         "noappledouble".into(),
         "noapplexattr".into(),
     ];
+    if fskit {
+        opts.push("backend=fskit".into());
+    }
     if mode == Mode::Ro {
         opts.push("ro".into());
     }
@@ -311,6 +329,14 @@ mod tests {
         assert!(a.contains("-p 2222"));
         let rw = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Rw).join(" ");
         assert!(!rw.split(&[',', ' '][..]).any(|t| t == "ro"));
+    }
+
+    #[test]
+    fn fskit_backend_flag() {
+        let on = build_args(&conn(AuthKind::Key), Path::new("/m"), Mode::Ro, true).join(" ");
+        let off = build_args(&conn(AuthKind::Key), Path::new("/m"), Mode::Ro, false).join(" ");
+        assert!(on.contains("backend=fskit"));
+        assert!(!off.contains("backend=fskit"));
     }
 
     #[test]
