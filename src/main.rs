@@ -1,8 +1,108 @@
 mod auth;
+mod cli;
 mod config;
 mod mount;
 mod secrets;
+mod tui;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use config::Store;
+
+#[derive(Parser)]
+#[command(name = "mountie", version, about = "Mount your SFTP servers in Finder, securely")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Add a new connection (guided)
+    Add,
+    /// Edit a connection
+    Edit { name: String },
+    /// Delete a connection and its saved credentials
+    Rm {
+        name: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List connections and their status
+    Ls,
+    /// Connect (mount) a server. Read-only unless --rw
+    Connect {
+        name: Option<String>,
+        /// Mount read/write
+        #[arg(long, conflicts_with = "ro")]
+        rw: bool,
+        /// Force read-only
+        #[arg(long)]
+        ro: bool,
+    },
+    /// Disconnect (unmount) a server
+    Disconnect {
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Open a connected server in Finder
+    Open { name: String },
+    /// Check reachability and host key of a connection
+    Test { name: String },
+    /// Check macFUSE, sshfs and authentication setup
+    Doctor,
+}
+
+/// ssh calls this binary as SSH_ASKPASS to fetch a key passphrase from Keychain.
+fn askpass_mode() -> bool {
+    let Some(name) = std::env::var_os("MOUNTIE_ASKPASS_FOR") else {
+        return false;
+    };
+    if let Ok(Some(p)) = secrets::load(&name.to_string_lossy(), secrets::Kind::Passphrase) {
+        println!("{}", p.as_str());
+    }
+    true
+}
 
 fn main() {
-    let _ = (auth::authenticate("x"), secrets::load("a", secrets::Kind::Password));
+    if askpass_mode() {
+        return;
+    }
+    if let Err(e) = run() {
+        eprintln!("{}error:{} {e:#}", cli::RED, cli::RESET);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args = Cli::parse();
+    let mut store = Store::load()?;
+    match args.cmd {
+        None => tui::run(&mut store),
+        Some(Cmd::Add) => cli::add(&mut store),
+        Some(Cmd::Edit { name }) => cli::edit(&mut store, &name),
+        Some(Cmd::Rm { name, yes }) => cli::remove(&mut store, &name, yes),
+        Some(Cmd::Ls) => {
+            cli::list(&store);
+            Ok(())
+        }
+        Some(Cmd::Connect { name, rw, ro }) => {
+            let n = match name {
+                Some(n) => n,
+                None => cli::pick(&store, "connect")?,
+            };
+            cli::connect(&store, &n, rw, ro)
+        }
+        Some(Cmd::Disconnect { name, all }) => {
+            let n = match (&name, all) {
+                (None, false) => Some(cli::pick(&store, "disconnect")?),
+                _ => name,
+            };
+            cli::disconnect(&store, n.as_deref(), all)
+        }
+        Some(Cmd::Open { name }) => cli::open(&store, &name),
+        Some(Cmd::Test { name }) => cli::test(&store, &name),
+        Some(Cmd::Doctor) => cli::doctor(&store),
+    }
 }
