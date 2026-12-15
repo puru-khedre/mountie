@@ -1,3 +1,7 @@
+mod auth;
+mod config;
+mod secrets;
+
 fn main() {
-    println!("Hello, world!");
+    let _ = (auth::authenticate("x"), secrets::load("a", secrets::Kind::Password));
 }
