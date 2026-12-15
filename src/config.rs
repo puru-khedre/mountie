@@ -54,6 +54,15 @@ pub struct Connection {
     pub tag: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// Bastion, e.g. "user@bastion.example.com:22" (key/agent auth only).
+    #[serde(default)]
+    pub jump_host: Option<String>,
+    /// Background agent remounts this connection if it goes stale.
+    #[serde(default)]
+    pub auto_reconnect: bool,
+    /// Background agent disconnects after this many idle minutes.
+    #[serde(default)]
+    pub idle_minutes: Option<u32>,
 }
 
 fn default_port() -> u16 {

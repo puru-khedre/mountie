@@ -4,6 +4,7 @@ mod config;
 mod import;
 mod mount;
 mod secrets;
+mod state;
 mod tui;
 
 use anyhow::Result;
@@ -53,6 +54,13 @@ enum Cmd {
     Test { name: String },
     /// Check macFUSE, sshfs and authentication setup
     Doctor,
+    /// Show recent activity
+    Log {
+        #[arg(short, default_value_t = 30)]
+        n: usize,
+    },
+    /// Reconnect everything that was active before (e.g. after restart)
+    Up,
     /// Import SFTP sites from FileZilla (sitemanager.xml)
     Import { path: Option<String> },
 }
@@ -107,6 +115,8 @@ fn run() -> Result<()> {
         Some(Cmd::Open { name }) => cli::open(&store, &name),
         Some(Cmd::Test { name }) => cli::test(&store, &name),
         Some(Cmd::Doctor) => cli::doctor(&store),
+        Some(Cmd::Log { n }) => cli::log(&store, n),
+        Some(Cmd::Up) => cli::up(&store),
         Some(Cmd::Import { path }) => import::run(&mut store, path),
     }
 }

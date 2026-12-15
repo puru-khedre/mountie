@@ -139,6 +139,8 @@ pub fn ensure_host_trusted(c: &Connection, confirm: &dyn Fn(&str) -> bool) -> Re
 
 pub struct ConnectOpts {
     pub mode: Mode,
+    /// Caller already authenticated (e.g. `mountie up` asks once for all).
+    pub authed: bool,
 }
 
 pub fn build_sshfs_args(c: &Connection, mount_point: &Path, mode: Mode) -> Vec<String> {
@@ -154,6 +156,9 @@ pub fn build_sshfs_args(c: &Connection, mount_point: &Path, mode: Mode) -> Vec<S
     ];
     if mode == Mode::Ro {
         opts.push("ro".into());
+    }
+    if let Some(j) = &c.jump_host {
+        opts.push(format!("ProxyJump={j}"));
     }
     match c.auth {
         AuthKind::Password => {
@@ -192,7 +197,9 @@ pub fn connect(
         State::Idle => {}
     }
 
-    auth::authenticate(&format!("Mountie wants to connect to {} ({})", c.name, c.host))?;
+    if !opts.authed {
+        auth::authenticate(&format!("Mountie wants to connect to {} ({})", c.name, c.host))?;
+    }
     ensure_host_trusted(c, confirm)?;
 
     let mp = store.ensure_mount_point(&c.name)?;
@@ -236,10 +243,15 @@ pub fn connect(
         bail!("sshfs failed: {}", err.trim());
     }
     log_event(store, &format!("connect {} mode={}", c.name, opts.mode.label()));
+    crate::state::mark_active(&store.paths, &c.name, opts.mode);
     Ok(mp)
 }
 
 pub fn disconnect(store: &Store, name: &str) -> Result<()> {
+    disconnect_as(store, name, "disconnect")
+}
+
+pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
     let mp = store.paths.mount_point(name);
     let table = mounted_paths();
     if !table.iter().any(|p| *p == mp.to_string_lossy()) {
@@ -257,7 +269,8 @@ pub fn disconnect(store: &Store, name: &str) -> Result<()> {
         }
     }
     store.remove_mount_point_if_empty(name);
-    log_event(store, &format!("disconnect {name}"));
+    log_event(store, &format!("{why} {name}"));
+    crate::state::mark_inactive(&store.paths, name);
     Ok(())
 }
 
@@ -277,6 +290,9 @@ mod tests {
             default_mode: Mode::Ro,
             tag: None,
             note: None,
+            jump_host: None,
+            auto_reconnect: false,
+            idle_minutes: None,
         }
     }
 
@@ -295,6 +311,14 @@ mod tests {
         assert!(a.contains("-p 2222"));
         let rw = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Rw).join(" ");
         assert!(!rw.split(&[',', ' '][..]).any(|t| t == "ro"));
+    }
+
+    #[test]
+    fn jump_host_becomes_proxyjump() {
+        let mut c = conn(AuthKind::Key);
+        c.jump_host = Some("me@bastion:2200".into());
+        let a = build_sshfs_args(&c, Path::new("/m"), Mode::Ro).join(" ");
+        assert!(a.contains("ProxyJump=me@bastion:2200"));
     }
 
     #[test]

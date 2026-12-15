@@ -103,6 +103,9 @@ pub fn run(store: &mut Store, path: Option<String>) -> Result<()> {
             default_mode: Mode::Ro,
             tag: None,
             note: Some("imported from FileZilla".into()),
+            jump_host: None,
+            auto_reconnect: false,
+            idle_minutes: None,
         })?;
         if let (AuthKind::Password, Some(pw)) = (auth, s.pass) {
             secrets::store(&name, Kind::Password, &pw)?;

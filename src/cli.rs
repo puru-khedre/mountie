@@ -110,6 +110,9 @@ pub fn add(store: &mut Store) -> Result<()> {
         "rw" => Mode::Rw,
         _ => Mode::Ro,
     };
+    let jump_host = opt(ask("Jump host / bastion, e.g. user@bastion:22 (key auth only)", None, false)?);
+    let idle_minutes = ask("Auto-disconnect after idle minutes (needs agent)", None, false)?.parse().ok();
+    let auto_reconnect = confirm("Auto-reconnect if the mount goes stale (needs agent)?");
 
     let c = Connection {
         name: name.clone(),
@@ -122,6 +125,9 @@ pub fn add(store: &mut Store) -> Result<()> {
         default_mode,
         tag,
         note,
+        jump_host,
+        auto_reconnect,
+        idle_minutes,
     };
     store.add(c)?;
     if let Some((k, v)) = secret_val {
@@ -167,6 +173,17 @@ pub fn edit(store: &mut Store, name: &str) -> Result<()> {
     c.note = opt(ask("Note", cur.note.as_deref(), false)?);
     let m = ask("Default mode (ro/rw)", Some(if cur.default_mode == Mode::Rw { "rw" } else { "ro" }), false)?;
     c.default_mode = if m == "rw" { Mode::Rw } else { Mode::Ro };
+    c.jump_host = opt(ask("Jump host (user@bastion:port)", cur.jump_host.as_deref(), false)?);
+    let idle = ask(
+        "Idle minutes before auto-disconnect (0 = never)",
+        Some(&cur.idle_minutes.unwrap_or(0).to_string()),
+        false,
+    )?;
+    c.idle_minutes = idle.parse::<u32>().ok().filter(|m| *m > 0);
+    c.auto_reconnect = confirm(&format!(
+        "Auto-reconnect if stale? (currently {})",
+        if cur.auto_reconnect { "yes" } else { "no" }
+    ));
     store.update(c)?;
     println!("\n{GREEN}Updated '{name}'.{RESET} Reconnect for changes to take effect.");
     Ok(())
@@ -185,6 +202,7 @@ pub fn remove(store: &mut Store, name: &str, yes: bool) -> Result<()> {
     }
     store.remove(name)?;
     secrets::delete_all(name);
+    crate::state::forget(&store.paths, name);
     store.remove_mount_point_if_empty(name);
     println!("{GREEN}Removed '{name}'.{RESET}");
     Ok(())
@@ -243,7 +261,7 @@ pub fn connect(store: &Store, name: &str, rw: bool, ro: bool) -> Result<()> {
         }
     }
     println!("Connecting to {BOLD}{name}{RESET} ({}) in {} mode...", c.host, mode.label());
-    let mp = mount::connect(store, c, ConnectOpts { mode }, &|p| {
+    let mp = mount::connect(store, c, ConnectOpts { mode, authed: false }, &|p| {
         println!("\n{YELLOW}{p}{RESET}");
         confirm("Trust this host?")
     })?;
@@ -354,6 +372,50 @@ pub fn doctor(store: &Store) -> Result<()> {
         println!("\nAll good.");
     } else {
         println!("\n{bad} problem(s) found.");
+    }
+    Ok(())
+}
+
+// ---------- log / up ----------
+
+pub fn log(store: &Store, n: usize) -> Result<()> {
+    let text = std::fs::read_to_string(store.paths.log_file()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        println!("No activity yet.");
+        return Ok(());
+    }
+    for l in &lines[lines.len().saturating_sub(n)..] {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+/// Reconnect everything that was active before (e.g. after a restart).
+pub fn up(store: &Store) -> Result<()> {
+    let st = crate::state::load(&store.paths);
+    if st.last_active.is_empty() {
+        println!("Nothing to restore. Connect something first.");
+        return Ok(());
+    }
+    auth::authenticate("Mountie wants to reconnect your previous servers")?;
+    let table = mount::mounted_paths();
+    for a in st.last_active {
+        let Some(c) = store.get(&a.name) else { continue };
+        if mount::state_of(store, &a.name, &table) == State::Mounted {
+            println!("{DIM}{} already connected{RESET}", a.name);
+            continue;
+        }
+        if mount::state_of(store, &a.name, &table) == State::Stale {
+            let _ = mount::disconnect_as(store, &a.name, "cleanup-stale");
+        }
+        match mount::connect(store, c, ConnectOpts { mode: a.mode, authed: true }, &|p| {
+            println!("\n{YELLOW}{p}{RESET}");
+            confirm("Trust this host?")
+        }) {
+            Ok(_) => println!("{GREEN}Connected {}{RESET} ({})", a.name, a.mode.label()),
+            Err(e) => println!("{RED}{} failed:{RESET} {e:#}", a.name),
+        }
     }
     Ok(())
 }
