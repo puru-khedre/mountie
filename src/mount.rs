@@ -160,9 +160,82 @@ fn is_known(host: &str, port: u16) -> bool {
         .unwrap_or(false)
 }
 
+/// "user@host:port" -> (host, port)
+pub fn parse_jump(j: &str) -> (String, u16) {
+    let hp = j.rsplit_once('@').map(|x| x.1).unwrap_or(j);
+    match hp.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        _ => (hp.to_string(), 22),
+    }
+}
+
+/// Read the target's host keys by doing a handshake through the jump host.
+/// A throwaway known_hosts file collects the keys; authentication may fail, that is fine.
+fn scan_via_jump(c: &Connection, jump: &str, tmp_dir: &Path) -> Option<(String, String)> {
+    let tmp = tmp_dir.join(format!("kh-scan-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let _ = Command::new("/usr/bin/ssh")
+        .args(["-o", &format!("ProxyJump={jump}")])
+        .args(["-o", &format!("UserKnownHostsFile={}", tmp.display())])
+        .args(["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args(["-o", "PreferredAuthentications=none"])
+        .args(["-p", &c.port.to_string(), &format!("{}@{}", c.user, c.host), "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let keys = std::fs::read_to_string(&tmp).ok()?;
+    let _ = std::fs::remove_file(&tmp);
+    if keys.trim().is_empty() {
+        return None;
+    }
+    let mut child = Command::new("/usr/bin/ssh-keygen")
+        .args(["-lf", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(keys.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    Some((keys, String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+fn append_known_hosts(keys: &str) -> Result<()> {
+    let kh = dirs::home_dir().context("no home dir")?.join(".ssh/known_hosts");
+    std::fs::create_dir_all(kh.parent().unwrap())?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(kh)?;
+    f.write_all(keys.as_bytes())?;
+    Ok(())
+}
+
 /// First-connect trust-on-first-use with explicit fingerprint confirmation.
 /// After this, sshfs runs with StrictHostKeyChecking=yes, so a changed key blocks.
-pub fn ensure_host_trusted(c: &Connection, confirm: &dyn Fn(&str) -> bool) -> Result<()> {
+/// With a jump host, both the bastion and the final target are pinned.
+pub fn ensure_host_trusted(c: &Connection, tmp_dir: &Path, confirm: &dyn Fn(&str) -> bool) -> Result<()> {
+    if let Some(j) = &c.jump_host {
+        let (jh, jp) = parse_jump(j);
+        if !is_known(&jh, jp) {
+            let (keys, fps) = scan_fingerprints(&jh, jp)
+                .with_context(|| format!("cannot reach jump host {jh}:{jp} to read its host key"))?;
+            let prompt = format!("First connection to JUMP HOST {jh}:{jp}. Fingerprints:\n{fps}\nVerify with your server admin.");
+            if !confirm(&prompt) {
+                bail!("jump host key not trusted; aborted");
+            }
+            append_known_hosts(&keys)?;
+        }
+        if is_known(&c.host, c.port) {
+            return Ok(());
+        }
+        let (keys, fps) = scan_via_jump(c, j, tmp_dir)
+            .with_context(|| format!("cannot read {}:{} host key through the jump host", c.host, c.port))?;
+        let prompt = format!(
+            "First connection to {}:{} (via {j}). Server fingerprints:\n{fps}\nVerify with your server admin.",
+            c.host, c.port
+        );
+        if !confirm(&prompt) {
+            bail!("host key not trusted; aborted");
+        }
+        return append_known_hosts(&keys);
+    }
     if is_known(&c.host, c.port) {
         return Ok(());
     }
@@ -175,11 +248,7 @@ pub fn ensure_host_trusted(c: &Connection, confirm: &dyn Fn(&str) -> bool) -> Re
     if !confirm(&prompt) {
         bail!("host key not trusted; aborted");
     }
-    let kh = dirs::home_dir().context("no home dir")?.join(".ssh/known_hosts");
-    std::fs::create_dir_all(kh.parent().unwrap())?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(kh)?;
-    f.write_all(keys.as_bytes())?;
-    Ok(())
+    append_known_hosts(&keys)
 }
 
 pub struct ConnectOpts {
@@ -263,7 +332,7 @@ pub fn connect(
     if !opts.authed {
         auth::authenticate(&format!("Mountie wants to connect to {} ({})", c.name, c.host))?;
     }
-    ensure_host_trusted(c, confirm)?;
+    ensure_host_trusted(c, &store.paths.meta, confirm)?;
 
     let mp = store.ensure_mount_point(&c.name)?;
     let args = build_sshfs_args(c, &mp, opts.mode);
@@ -379,6 +448,13 @@ mod tests {
         assert!(a.contains("-p 2222"));
         let rw = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Rw).join(" ");
         assert!(!rw.split(&[',', ' '][..]).any(|t| t == "ro"));
+    }
+
+    #[test]
+    fn parses_jump_spec() {
+        assert_eq!(parse_jump("me@bastion.example.com:2200"), ("bastion.example.com".into(), 2200));
+        assert_eq!(parse_jump("me@bastion"), ("bastion".into(), 22));
+        assert_eq!(parse_jump("bastion"), ("bastion".into(), 22));
     }
 
     #[test]
