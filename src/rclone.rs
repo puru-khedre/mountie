@@ -156,10 +156,12 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, log: &Path) ->
     a
 }
 
-/// Options for the NFS mount. The long `timeo` (60 s, fixed) is what stops macOS from popping up
+/// Options for the NFS mount. `nobrowse` keeps the confusing "localhost" entry (and Finder's own
+/// Disconnect button) out of Finder's sidebar; `mutejukebox` stops "busy, retry" replies from
+/// counting as a dead server. The long `timeo` (60 s, fixed) is what stops macOS from popping up
 /// "Server connections interrupted" whenever a first listing of a huge folder takes 10+ seconds.
 pub fn nfs_options(port: u16, mode: Mode) -> String {
-    let mut o = format!("vers=3,tcp,port={port},mountport={port},timeo=600,dumbtimer,intr,locallocks,nodev,nosuid");
+    let mut o = format!("vers=3,tcp,port={port},mountport={port},timeo=600,dumbtimer,mutejukebox,intr,locallocks,nodev,nosuid,nobrowse");
     if mode == Mode::Ro {
         o.push_str(",rdonly");
     }
@@ -348,7 +350,7 @@ mod tests {
     #[test]
     fn nfs_options_long_timeout_and_ro() {
         let ro = nfs_options(5000, Mode::Ro);
-        assert!(ro.contains("timeo=600") && ro.contains("dumbtimer") && ro.contains("port=5000") && ro.ends_with("rdonly"));
+        assert!(ro.contains("mutejukebox") && ro.contains("nobrowse") && ro.contains("timeo=600") && ro.contains("dumbtimer") && ro.contains("port=5000") && ro.ends_with("rdonly"));
         assert!(!nfs_options(5000, Mode::Rw).contains("rdonly"));
     }
 
