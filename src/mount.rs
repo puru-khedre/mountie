@@ -489,6 +489,7 @@ pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
         let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
     }
     let _ = std::fs::remove_file(crate::rclone::rc_socket(name));
+    let _ = std::fs::remove_dir_all(crate::rclone::cache_dir(name));
     store.remove_mount_point_if_empty(name);
     log_event(store, &format!("{why} {name}"));
     crate::state::mark_inactive(&store.paths, name);
