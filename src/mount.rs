@@ -307,7 +307,6 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, fskit: bool) -
         format!("entry_timeout={}", if mode == Mode::Ro { 120 } else { 5 }),
         format!("negative_timeout={}", if mode == Mode::Ro { 60 } else { 5 }),
         "Compression=yes".into(),
-        "max_conns=4".into(),
         "noapplexattr".into(),
     ];
     if fskit {
@@ -318,6 +317,10 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, fskit: bool) -
     }
     if let Some(j) = &c.jump_host {
         opts.push(jump_option(c, j));
+    }
+    // Parallel connections can't share a password fed through stdin, so key auth only.
+    if c.auth == AuthKind::Key {
+        opts.push("max_conns=4".into());
     }
     match c.auth {
         AuthKind::Password => {
@@ -510,6 +513,14 @@ mod tests {
         let o = a.iter().position(|x| x == "-o").map(|i| a[i + 1].clone()).unwrap_or_default();
         assert!(o.contains("PreferredAuthentications=password"), "{o}");
         assert!(!o.contains("keyboard-interactive"));
+    }
+
+    #[test]
+    fn parallel_connections_only_for_key_auth() {
+        let pw = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Ro).join(" ");
+        assert!(pw.contains("password_stdin") && !pw.contains("max_conns"));
+        let key = build_sshfs_args(&conn(AuthKind::Key), Path::new("/m"), Mode::Ro).join(" ");
+        assert!(key.contains("max_conns=4") && !key.contains("password_stdin"));
     }
 
     #[test]
