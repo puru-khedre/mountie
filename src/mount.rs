@@ -298,6 +298,16 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, fskit: bool) -
         "ConnectTimeout=15".into(),
         "StrictHostKeyChecking=yes".into(),
         "noappledouble".into(),
+        // Finder asks for every name, size and date again and again; on a distant server each
+        // miss is a network round trip. Cache aggressively when read-only (nothing local can
+        // change), moderately when writable. Logs and text compress well, so compress.
+        "dir_cache=yes".into(),
+        format!("dcache_timeout={}", if mode == Mode::Ro { 600 } else { 30 }),
+        format!("attr_timeout={}", if mode == Mode::Ro { 120 } else { 5 }),
+        format!("entry_timeout={}", if mode == Mode::Ro { 120 } else { 5 }),
+        format!("negative_timeout={}", if mode == Mode::Ro { 60 } else { 5 }),
+        "Compression=yes".into(),
+        "max_conns=4".into(),
         "noapplexattr".into(),
     ];
     if fskit {
