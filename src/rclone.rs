@@ -144,7 +144,8 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, log: &Path) ->
         "--log-file".into(),
         log.display().to_string(),
         "--log-level".into(),
-        "NOTICE".into(),
+        // MOUNTIE_DEBUG=1 mountie connect … logs every remote operation with timings (for diagnosing slowness).
+        if std::env::var_os("MOUNTIE_DEBUG").is_some() { "DEBUG" } else { "NOTICE" }.into(),
         // Directory listings carry names, sizes and dates; keep them so Finder/ls never go back
         // per file. Read-only: nothing local changes, so cache long. Writable: shorter.
         "--dir-cache-time".into(),
