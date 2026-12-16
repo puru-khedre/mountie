@@ -53,3 +53,49 @@ pub fn mark_inactive(p: &Paths, name: &str) {
 pub fn forget(p: &Paths, name: &str) {
     mark_inactive(p, name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> Paths {
+        let root = std::env::temp_dir().join(format!("mountie-st-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = Paths { meta: root.join(".mountie"), root };
+        p.ensure().unwrap();
+        p
+    }
+
+    #[test]
+    fn empty_when_no_file_or_garbage() {
+        let p = tmp("none");
+        assert!(load(&p).last_active.is_empty());
+        fs::write(file(&p), "garbage").unwrap();
+        assert!(load(&p).last_active.is_empty());
+        let _ = fs::remove_dir_all(&p.root);
+    }
+
+    #[test]
+    fn mark_active_replaces_and_inactive_removes() {
+        let p = tmp("mark");
+        mark_active(&p, "a", Mode::Ro);
+        mark_active(&p, "b", Mode::Rw);
+        mark_active(&p, "a", Mode::Rw); // mode change replaces, no duplicate
+        let s = load(&p);
+        assert_eq!(s.last_active.len(), 2);
+        assert!(s.last_active.contains(&Active { name: "a".into(), mode: Mode::Rw }));
+        mark_inactive(&p, "a");
+        forget(&p, "b");
+        assert!(load(&p).last_active.is_empty());
+        let _ = fs::remove_dir_all(&p.root);
+    }
+
+    #[test]
+    fn state_file_is_private() {
+        let p = tmp("perm");
+        mark_active(&p, "a", Mode::Ro);
+        let mode = fs::metadata(file(&p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&p.root);
+    }
+}

@@ -136,4 +136,37 @@ mod tests {
         assert_eq!(s[0].name, "Prod & Co");
         assert_eq!(sanitize(&s[0].name), "Prod---Co");
     }
+
+    #[test]
+    fn sanitize_edge_cases() {
+        assert_eq!(sanitize("my server"), "my-server");
+        assert_eq!(sanitize("../../etc"), "etc");
+        assert_eq!(sanitize("-.x.-"), "x");
+        assert_eq!(sanitize("ok_name-1"), "ok_name-1");
+        assert!(validate_ok(&sanitize("Prod & Co")));
+    }
+
+    fn validate_ok(n: &str) -> bool {
+        crate::config::validate_name(n).is_ok()
+    }
+
+    #[test]
+    fn skips_non_sftp_and_incomplete_sites() {
+        let xml = r#"<Servers>
+<Server><Host>ftp.x</Host><Protocol>0</Protocol><User>u</User><Name>ftp</Name></Server>
+<Server><Protocol>1</Protocol><User>u</User><Name>no host</Name></Server>
+<Server><Host>ok.example</Host><Protocol>1</Protocol><User>u</User><Name>good</Name></Server>
+</Servers>"#;
+        let s = parse(xml);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, "good");
+        assert_eq!(s[0].port, 22, "default port");
+        assert!(s[0].pass.is_none());
+    }
+
+    #[test]
+    fn empty_input_gives_no_sites() {
+        assert!(parse("").is_empty());
+        assert!(parse("<FileZilla3></FileZilla3>").is_empty());
+    }
 }

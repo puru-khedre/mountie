@@ -304,7 +304,10 @@ pub fn connect(store: &crate::config::Store, c: &Connection, mp: &Path, mode: Mo
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if mount::mounted_paths().iter().any(|p| *p == mps) {
+        // The mount table lists real paths (/private/var/..), so compare canonical forms too.
+        let real = std::fs::canonicalize(mp).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| mps.clone());
+        let is_up = || mount::mounted_paths().iter().any(|p| *p == mps || *p == real);
+        if is_up() {
             return Ok(());
         }
         let _ = child.kill();

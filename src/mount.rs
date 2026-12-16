@@ -151,8 +151,10 @@ fn host_pattern(host: &str, port: u16) -> String {
 }
 
 fn is_known(host: &str, port: u16) -> bool {
+    // Same file we append to and hand to rclone (ssh-keygen alone would use the passwd home).
+    let kh = dirs::home_dir().unwrap_or_default().join(".ssh/known_hosts");
     Command::new("/usr/bin/ssh-keygen")
-        .args(["-F", &host_pattern(host, port)])
+        .args(["-F", &host_pattern(host, port), "-f", &kh.to_string_lossy()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

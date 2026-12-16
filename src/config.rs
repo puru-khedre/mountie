@@ -141,7 +141,11 @@ pub struct Store {
 
 impl Store {
     pub fn load() -> Result<Self> {
-        let paths = Paths::resolve()?;
+        Self::load_from(Paths::resolve()?)
+    }
+
+    /// Load from explicit paths (tests use a temp dir instead of the environment).
+    pub fn load_from(paths: Paths) -> Result<Self> {
         paths.ensure()?;
         let file = paths.config_file();
         let conns = if file.exists() {
@@ -250,5 +254,112 @@ mod tests {
         assert_eq!(c.port, 22);
         assert_eq!(c.default_mode, Mode::Ro);
         assert_eq!(c.remote_dir, "/");
+    }
+
+    fn tmp(tag: &str) -> Paths {
+        let root = std::env::temp_dir().join(format!("mountie-ut-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        Paths { meta: root.join(".mountie"), root }
+    }
+
+    fn conn(name: &str) -> Connection {
+        serde_json::from_str(&format!(r#"{{"name":"{name}","host":"h","user":"u"}}"#)).unwrap()
+    }
+
+    #[test]
+    fn store_add_update_remove_persist() {
+        let p = tmp("crud");
+        let root = p.root.clone();
+        let mut s = Store::load_from(Paths { root: p.root.clone(), meta: p.meta.clone() }).unwrap();
+        assert!(s.list().is_empty());
+        s.add(conn("a")).unwrap();
+        s.add(conn("b")).unwrap();
+        assert!(s.add(conn("a")).is_err(), "duplicate names are rejected");
+        assert!(s.add(conn("../evil")).is_err(), "bad names are rejected");
+
+        let mut b = conn("b");
+        b.port = 2200;
+        s.update(b).unwrap();
+        assert!(s.update(conn("zzz")).is_err());
+
+        // reload from disk
+        let s2 = Store::load_from(Paths { root: p.root.clone(), meta: p.meta.clone() }).unwrap();
+        assert_eq!(s2.list().len(), 2);
+        assert_eq!(s2.get("b").unwrap().port, 2200);
+
+        let mut s3 = s2;
+        assert_eq!(s3.remove("a").unwrap().name, "a");
+        assert!(s3.remove("a").is_err());
+        assert_eq!(s3.list().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn config_files_are_private() {
+        let p = tmp("perm");
+        let root = p.root.clone();
+        let meta = p.meta.clone();
+        let mut s = Store::load_from(p).unwrap();
+        s.add(conn("a")).unwrap();
+        let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&meta), 0o700);
+        assert_eq!(mode(&meta.join("connections.json")), 0o600);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_config_is_an_error_not_data_loss() {
+        let p = tmp("corrupt");
+        let root = p.root.clone();
+        p.ensure().unwrap();
+        fs::write(p.config_file(), "{ not json").unwrap();
+        let err = Store::load_from(Paths { root: p.root.clone(), meta: p.meta.clone() }).err().expect("must fail");
+        assert!(err.to_string().contains("corrupt config"));
+        assert_eq!(fs::read_to_string(p.config_file()).unwrap(), "{ not json", "file left untouched");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prod_tag_detection() {
+        let mut c = conn("a");
+        assert!(!c.is_prod());
+        c.tag = Some("PROD".into());
+        assert!(c.is_prod());
+        c.tag = Some("production".into());
+        assert!(c.is_prod());
+        c.tag = Some("staging".into());
+        assert!(!c.is_prod());
+    }
+
+    #[test]
+    fn name_length_and_charset() {
+        assert!(validate_name(&"a".repeat(64)).is_ok());
+        assert!(validate_name(&"a".repeat(65)).is_err());
+        assert!(validate_name("with space").is_err());
+        assert!(validate_name("ünï").is_err());
+        assert!(validate_name("ok_name-1").is_ok());
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+        assert_eq!(expand_tilde("rel/path"), PathBuf::from("rel/path"));
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~/x/y"), home.join("x/y"));
+    }
+
+    #[test]
+    fn mount_point_only_removed_when_empty() {
+        let p = tmp("mp");
+        let root = p.root.clone();
+        let s = Store::load_from(p).unwrap();
+        let mp = s.ensure_mount_point("x").unwrap();
+        fs::write(mp.join("keep.txt"), "data").unwrap();
+        s.remove_mount_point_if_empty("x");
+        assert!(mp.join("keep.txt").exists(), "never deletes a non-empty folder");
+        fs::remove_file(mp.join("keep.txt")).unwrap();
+        s.remove_mount_point_if_empty("x");
+        assert!(!mp.exists());
+        let _ = fs::remove_dir_all(root);
     }
 }

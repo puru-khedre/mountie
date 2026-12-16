@@ -242,4 +242,14 @@ mod tests {
         assert!(x.contains("MOUNTIE_HOME"));
         assert!(x.contains("KeepAlive"));
     }
+
+    #[test]
+    fn plist_without_home_env_and_valid_shape() {
+        let x = plist_xml("/usr/local/bin/mountie", "/tmp/a.log", None);
+        assert!(!x.contains("MOUNTIE_HOME"));
+        assert!(x.contains("<key>RunAtLoad</key><true/>"));
+        assert!(x.contains("/usr/local/bin/mountie"));
+        assert!(x.trim_start().starts_with("<?xml"));
+        assert_eq!(x.matches("<dict>").count(), x.matches("</dict>").count());
+    }
 }
