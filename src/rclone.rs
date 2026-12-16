@@ -61,6 +61,11 @@ pub fn remote_spec(c: &Connection) -> String {
     }
     p.push("disable_hashcheck=true".into());
     p.push("set_modtime=false".into());
+    // SFTP packets default to 32 KB, i.e. one round trip per 32 KB. OpenSSH accepts up to 256 KB,
+    // which is ~8x faster on a high-latency link (prod: ~300 ms RTT, ~50 KB/s before).
+    // MOUNTIE_SFTP_CHUNK=32Ki switches back for servers that reject big packets.
+    let chunk = std::env::var("MOUNTIE_SFTP_CHUNK").unwrap_or_else(|_| "255Ki".into());
+    p.push(format!("chunk_size={chunk}"));
     format!(":{}:{}", p.join(","), c.remote_dir)
 }
 
