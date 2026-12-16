@@ -14,6 +14,7 @@ pub const RED: &str = "\x1b[31m";
 pub const GREEN: &str = "\x1b[32m";
 pub const YELLOW: &str = "\x1b[33m";
 pub const DIM: &str = "\x1b[2m";
+const REV: &str = "\x1b[7m";
 pub const BOLD: &str = "\x1b[1m";
 pub const RESET: &str = "\x1b[0m";
 
@@ -56,6 +57,46 @@ fn secret(label: &str) -> Result<String> {
     Ok(rpassword::prompt_password(format!("{label}: "))?)
 }
 
+/// Choose the login type with p / k / arrow keys, confirm with Enter. Nothing typed
+/// is echoed, so a password typed here by mistake never appears on screen.
+fn choose_auth() -> Result<AuthKind> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::Write;
+    let draw = |k: AuthKind| {
+        let (p, kk) = if k == AuthKind::Password { (REV, "") } else { ("", REV) };
+        print!("\r\x1b[2KLogin with:  {p} p: password {RESET}  {kk} k: SSH key {RESET}   {DIM}(p / k or arrows, then Enter){RESET}");
+        let _ = std::io::stdout().flush();
+    };
+    let mut cur = AuthKind::Password;
+    enable_raw_mode()?;
+    draw(cur);
+    let done = loop {
+        match read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break false,
+                KeyCode::Enter => break true,
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => cur = AuthKind::Password,
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'k') => cur = AuthKind::Key,
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                    cur = if cur == AuthKind::Password { AuthKind::Key } else { AuthKind::Password }
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+        draw(cur);
+    };
+    let _ = disable_raw_mode();
+    if !done {
+        println!();
+        anyhow::bail!("cancelled");
+    }
+    println!("\r\x1b[2KLogin with:  {}", if cur == AuthKind::Key { "SSH key" } else { "password" });
+    Ok(cur)
+}
+
 fn opt(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
@@ -80,13 +121,7 @@ pub fn add(store: &mut Store) -> Result<()> {
             Err(_) => println!("{RED}  invalid port{RESET}"),
         }
     };
-    let auth_kind = loop {
-        match ask("Auth: password or key", Some("password"), false)?.to_lowercase().as_str() {
-            "password" | "p" => break AuthKind::Password,
-            "key" | "k" => break AuthKind::Key,
-            _ => println!("{RED}  type 'password' or 'key'{RESET}"),
-        }
-    };
+    let auth_kind = choose_auth()?;
     let mut key_path = None;
     let mut secret_val = None;
     match auth_kind {
