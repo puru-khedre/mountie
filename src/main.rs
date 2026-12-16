@@ -48,6 +48,9 @@ enum Cmd {
         name: Option<String>,
         #[arg(long)]
         all: bool,
+        /// Disconnect even if busy (writable mounts may lose unsaved writes)
+        #[arg(long)]
+        force: bool,
     },
     /// Open a connected server in Finder
     Open { name: String },
@@ -123,7 +126,8 @@ fn run() -> Result<()> {
             };
             cli::connect(&store, &n, rw, ro)
         }
-        Some(Cmd::Disconnect { name, all }) => {
+        Some(Cmd::Disconnect { name, all, force }) => {
+            mount::FORCE.store(force, std::sync::atomic::Ordering::Relaxed);
             let n = match (&name, all) {
                 (None, false) => Some(cli::pick(&store, "disconnect")?),
                 _ => name,

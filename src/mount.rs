@@ -406,6 +406,9 @@ pub fn connect(
     Ok(mp)
 }
 
+/// Set by `--force`: cut a busy writable mount loose.
+pub static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn disconnect(store: &Store, name: &str) -> Result<()> {
     disconnect_as(store, name, "disconnect")
 }
@@ -414,17 +417,41 @@ pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
     let mp = store.paths.mount_point(name);
     let table = mounted_paths();
     if !table.iter().any(|p| *p == mp.to_string_lossy()) {
+        // Already gone (e.g. released after a busy attempt): clear leftovers so the agent
+        // and `mountie up` don't bring it back.
+        for pid in sshfs_pids(&mp.to_string_lossy()) {
+            let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        crate::state::mark_inactive(&store.paths, name);
+        store.remove_mount_point_if_empty(name);
         bail!("'{name}' is not connected");
     }
-    let ok = Command::new("/sbin/umount").arg(&mp).status()?.success();
+    let mps = mp.to_string_lossy().to_string();
+    let quiet = |c: &mut Command| c.stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let force_unmount = |mp: &Path| quiet(Command::new("/usr/sbin/diskutil").args(["unmount", "force"]).arg(mp));
+    let ok = quiet(Command::new("/sbin/umount").arg(&mp)) || force_unmount(&mp);
     if !ok {
-        let forced = Command::new("/usr/sbin/diskutil")
-            .args(["unmount", "force"])
-            .arg(&mp)
-            .status()?
-            .success();
-        if !forced {
-            bail!("could not unmount {}. Close files using it and retry", mp.display());
+        // Busy: Finder or another app is using it. Read-only mounts are safe to cut loose;
+        // a writable one could lose unsaved writes, so that needs --force.
+        let ro = crate::state::load(&store.paths)
+            .last_active
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.mode == Mode::Ro)
+            .unwrap_or(false);
+        if ro || FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            for pid in sshfs_pids(&mps) {
+                let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            if !(quiet(Command::new("/sbin/umount").arg(&mp)) || force_unmount(&mp)) {
+                bail!("could not unmount {}. Close Finder windows or apps using it and retry", mp.display());
+            }
+        } else {
+            bail!(
+                "{} is busy (Finder window or app using it). Close them and retry, or use: mountie disconnect {name} --force",
+                mp.display()
+            );
         }
     }
     // A hung sshfs can outlive the unmount; make sure nothing is left behind.
