@@ -472,7 +472,11 @@ pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
             );
         }
     }
-    // rclone may still be uploading just-written files: let it finish and exit on its own.
+    // `rclone serve nfs` keeps running after the unmount; uploads are already flushed (above), so
+    // ask it to stop and give it a moment to exit before the hard kill below.
+    for pid in sshfs_pids(&mp.to_string_lossy()) {
+        let _ = Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).status();
+    }
     for _ in 0..100 {
         if sshfs_pids(&mp.to_string_lossy()).is_empty() {
             break;

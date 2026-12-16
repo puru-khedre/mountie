@@ -1,5 +1,6 @@
-//! rclone engine. `rclone nfsmount` serves the remote over a local NFS server, so it needs no
-//! macFUSE and keeps a real directory cache (names + sizes + dates arrive in one listing).
+//! rclone engine. `rclone serve nfs` serves the remote over a local NFS server and Mountie mounts
+//! it itself (so it can pick the mount options). No macFUSE needed, and it keeps a real directory
+//! cache (names + sizes + dates arrive in one listing).
 //! sshfs on macFUSE's FSKit backend asks the server once per file, which is unusable on a
 //! high-latency server with big folders.
 
@@ -120,11 +121,15 @@ pub fn wait_uploads(name: &str, max: Duration) -> bool {
 pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, log: &Path) -> Vec<String> {
     let ro = mode == Mode::Ro;
     let mut a: Vec<String> = vec![
-        "nfsmount".into(),
+        "serve".into(),
+        "nfs".into(),
         remote_spec(c),
-        mount_point.display().to_string(),
-        "--volname".into(),
-        c.name.clone(),
+        // Port 0 = any free port; it is read back from the log. Loopback only.
+        "--addr".into(),
+        "127.0.0.1:0".into(),
+        // Marker so the process can be found again by its mount point (see mount::sshfs_pids).
+        "--user-agent".into(),
+        format!("mountie:{}", mount_point.display()),
         "--contimeout".into(),
         "15s".into(),
         "--timeout".into(),
@@ -139,8 +144,6 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, log: &Path) ->
         // per file. Read-only: nothing local changes, so cache long. Writable: shorter.
         "--dir-cache-time".into(),
         if ro { "10m".into() } else { "30s".into() },
-        "--attr-timeout".into(),
-        if ro { "10m".into() } else { "5s".into() },
         "--no-modtime".into(),
     ];
     if ro {
@@ -151,6 +154,29 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, log: &Path) ->
         a.extend(["--rc".into(), "--rc-no-auth".into(), "--rc-addr".into(), format!("unix://{}", rc_socket(&c.name).display())]);
     }
     a
+}
+
+/// Options for the NFS mount. The long `timeo` (60 s, fixed) is what stops macOS from popping up
+/// "Server connections interrupted" whenever a first listing of a huge folder takes 10+ seconds.
+pub fn nfs_options(port: u16, mode: Mode) -> String {
+    let mut o = format!("vers=3,tcp,port={port},mountport={port},timeo=600,dumbtimer,intr,locallocks,nodev,nosuid");
+    if mode == Mode::Ro {
+        o.push_str(",rdonly");
+    }
+    o
+}
+
+/// Port from rclone's log line `NFS Server running at 127.0.0.1:57148`.
+fn server_port(log: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(log).ok()?;
+    let line = text.lines().find(|l| l.contains("NFS Server running at"))?;
+    line.rsplit(':').next()?.trim().parse().ok()
+}
+
+fn kill_pids(pids: &[u32], sig: &str) {
+    for p in pids {
+        let _ = Command::new("/bin/kill").args([sig, &p.to_string()]).status();
+    }
 }
 
 /// Obscure a secret the way rclone wants it in env vars (`rclone obscure -`, via stdin).
@@ -172,6 +198,14 @@ pub fn connect(store: &crate::config::Store, c: &Connection, mp: &Path, mode: Mo
     let _ = std::fs::remove_file(&log);
     let _ = std::fs::remove_file(rc_socket(&c.name));
     let args = build_args(c, mp, mode, &log);
+    // Nothing is mounted here (caller checked), so any rclone still carrying this mount point is a
+    // leftover, e.g. after the mount was force-ejected from Finder's "Disconnect All" dialog.
+    let mps = mp.to_string_lossy().to_string();
+    let old = mount::sshfs_pids(&mps);
+    if !old.is_empty() {
+        kill_pids(&old, "-KILL");
+        std::thread::sleep(Duration::from_millis(300));
+    }
 
     let mut cmd = Command::new(&rclone);
     cmd.args(&args)
@@ -211,20 +245,49 @@ pub fn connect(store: &crate::config::Store, c: &Connection, mp: &Path, mode: Mo
     }
 
     let mut child = cmd.spawn().context("failed to start rclone")?;
-    let mps = mp.to_string_lossy().to_string();
     let start = Instant::now();
-    loop {
-        if mount::mounted_paths().iter().any(|p| *p == mps) {
-            return Ok(());
+    // 1) wait for rclone's NFS server to come up (it exits with an error if login fails)
+    let port = loop {
+        if let Some(p) = server_port(&log) {
+            break Some(p);
         }
         if let Ok(Some(_)) = child.try_wait() {
-            break;
+            break None;
         }
         if start.elapsed() > Duration::from_secs(40) {
             let _ = child.kill();
-            break;
+            break None;
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // 2) mount it
+    if let Some(port) = port {
+        let mut m = Command::new("/sbin/mount")
+            .args(["-t", "nfs", "-o", &nfs_options(port, mode), "localhost:/"])
+            .arg(mp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to run mount")?;
+        let t0 = Instant::now();
+        loop {
+            if let Ok(Some(_)) = m.try_wait() {
+                break;
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                let _ = m.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if mount::mounted_paths().iter().any(|p| *p == mps) {
+            return Ok(());
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        store.remove_mount_point_if_empty(&c.name);
+        bail!("could not mount the local NFS share at {}", mp.display());
     }
     store.remove_mount_point_if_empty(&c.name);
     let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -233,7 +296,7 @@ pub fn connect(store: &crate::config::Store, c: &Connection, mp: &Path, mode: Mo
         .rev()
         .find(|l| l.contains("CRITICAL") || l.contains("ERROR"))
         .map(|l| l.split_once(": ").map(|x| x.1).unwrap_or(l))
-        .unwrap_or("rclone exited without mounting");
+        .unwrap_or("rclone exited before it was ready");
     bail!("rclone failed: {}", why.trim())
 }
 
@@ -273,6 +336,20 @@ mod tests {
         assert!(a.contains("--read-only") && a.contains("--dir-cache-time 10m"));
         let w = build_args(&conn(AuthKind::Key), Path::new("/m"), Mode::Rw, Path::new("/l")).join(" ");
         assert!(!w.contains("--read-only") && w.contains("--vfs-cache-mode writes"));
+    }
+
+    #[test]
+    fn serves_nfs_and_marks_mount_point() {
+        let a = build_args(&conn(AuthKind::Key), Path::new("/m/x"), Mode::Ro, Path::new("/l")).join(" ");
+        assert!(a.starts_with("serve nfs ") && a.contains("--addr 127.0.0.1:0") && a.contains("--user-agent mountie:/m/x"));
+        assert!(!a.contains("--attr-timeout") && !a.contains("--volname"));
+    }
+
+    #[test]
+    fn nfs_options_long_timeout_and_ro() {
+        let ro = nfs_options(5000, Mode::Ro);
+        assert!(ro.contains("timeo=600") && ro.contains("dumbtimer") && ro.contains("port=5000") && ro.ends_with("rdonly"));
+        assert!(!nfs_options(5000, Mode::Rw).contains("rdonly"));
     }
 
     #[test]
