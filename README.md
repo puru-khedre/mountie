@@ -1,18 +1,26 @@
 # Mountie
 
 Manage many SFTP servers from the terminal and browse them in Finder.
-Mountie wraps macFUSE + SSHFS: connect once, close the app, keep working in Finder.
+Mountie mounts servers with **rclone** (a local NFS server, no kernel extension) and keeps a
+directory cache, so big folders on slow servers open fast: listings carry names, sizes and dates
+in one go. connect once, close the app, keep working in Finder.
 
 ## Requirements
+
+```bash
+brew install rclone
+```
+
+Fallback engine (slower on big folders over high latency; used only if rclone is missing, or with
+`MOUNTIE_ENGINE=sshfs`):
 
 ```bash
 brew install --cask macfuse            # approve in System Settings > Privacy & Security
 brew install gromgit/fuse/sshfs-mac
 ```
 
-On macOS 26 or newer, also enable macFUSE in System Settings > General >
-Login Items & Extensions > File System Extensions (Mountie then uses macFUSE's
-FSKit backend automatically).
+On macOS 26 or newer the sshfs fallback also needs macFUSE enabled in System Settings > General >
+Login Items & Extensions > File System Extensions.
 
 Run `mountie doctor` to verify.
 
@@ -56,7 +64,7 @@ Set a jump host like `user@bastion:22` on a connection. With key auth, the basti
 uses the same key as the connection. With password auth it uses your ssh-agent or
 `~/.ssh/config`. Both the bastion and the target host keys are pinned on first connect.
 
-Mounts are independent background `sshfs` processes: closing Mountie does not disconnect.
+Mounts are independent background `rclone` (or `sshfs`) processes: closing Mountie does not disconnect.
 They do not survive a Mac restart (OS limitation).
 
 ## Layout
@@ -70,7 +78,8 @@ They do not survive a Mac restart (OS limitation).
 
 - Passwords and key passphrases live only in the macOS Keychain.
 - Every connect asks for Touch ID (or the login password as fallback).
-- Passwords reach sshfs via stdin, never via command-line arguments.
+- Passwords reach rclone/sshfs via stdin or environment, never via command-line arguments.
+- Writable mounts: Mountie waits for rclone to finish uploading before it unmounts.
 - Host keys are confirmed once by fingerprint, then pinned (`StrictHostKeyChecking=yes`).
 - Config is `0600`, config directory `0700`.
 - Default mode is read-only.

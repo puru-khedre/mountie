@@ -384,13 +384,18 @@ pub fn doctor(store: &Store) -> Result<()> {
         }
     };
     check(
-        std::path::Path::new("/Library/Filesystems/macfuse.fs").exists(),
-        "macFUSE installed",
+        crate::rclone::find_rclone().is_some(),
+        "rclone installed (fast engine)",
+        "rclone missing (falls back to slower sshfs). Install: brew install rclone",
+    );
+    check(
+        std::path::Path::new("/Library/Filesystems/macfuse.fs").exists() || crate::rclone::use_rclone(),
+        "macFUSE installed (only needed for the sshfs fallback)",
         "macFUSE missing. Install: brew install --cask macfuse  (then approve it in System Settings > Privacy & Security and restart if asked)",
     );
     check(
-        mount::find_sshfs().is_some(),
-        "sshfs installed",
+        mount::find_sshfs().is_some() || crate::rclone::use_rclone(),
+        "sshfs installed (only needed for the fallback)",
         "sshfs missing. Install: brew install gromgit/fuse/sshfs-mac",
     );
     check(

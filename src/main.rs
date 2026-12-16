@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod import;
 mod mount;
+mod rclone;
 mod secrets;
 mod state;
 mod tui;
@@ -91,7 +92,11 @@ fn askpass_mode() -> bool {
     let Some(name) = std::env::var_os("MOUNTIE_ASKPASS_FOR") else {
         return false;
     };
-    if let Ok(Some(p)) = secrets::load(&name.to_string_lossy(), secrets::Kind::Passphrase) {
+    let kind = match std::env::var("MOUNTIE_ASKPASS_KIND").as_deref() {
+        Ok("password") => secrets::Kind::Password,
+        _ => secrets::Kind::Passphrase,
+    };
+    if let Ok(Some(p)) = secrets::load(&name.to_string_lossy(), kind) {
         println!("{}", p.as_str());
     }
     true

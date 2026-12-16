@@ -83,7 +83,7 @@ fn process_list() -> Vec<(u32, String)> {
 pub fn sshfs_pids(mount_point: &str) -> Vec<u32> {
     process_list()
         .into_iter()
-        .filter(|(_, c)| c.contains("sshfs") && c.contains(mount_point))
+        .filter(|(_, c)| (c.contains("sshfs") || c.contains("rclone")) && c.contains(mount_point))
         .map(|(p, _)| p)
         .collect()
 }
@@ -96,7 +96,7 @@ pub fn has_open_files(mount_point: &str) -> bool {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.strip_prefix('c'))
-        .any(|cmd| !matches!(cmd, "sshfs" | "ssh" | "mountie" | "mount_macfuse"))
+        .any(|cmd| !matches!(cmd, "sshfs" | "rclone" | "ssh" | "mountie" | "mount_macfuse"))
 }
 
 /// ssh transport processes for this connection (they are orphaned from sshfs).
@@ -351,7 +351,12 @@ pub fn connect(
     opts: ConnectOpts,
     confirm: &dyn Fn(&str) -> bool,
 ) -> Result<PathBuf> {
-    let sshfs = find_sshfs().context("sshfs not found. Run `mountie doctor` for setup help")?;
+    let use_rclone = crate::rclone::use_rclone();
+    let sshfs = if use_rclone {
+        PathBuf::new()
+    } else {
+        find_sshfs().context("neither rclone nor sshfs found. Run `mountie doctor` for setup help")?
+    };
     let table = mounted_paths();
     match state_of(store, &c.name, &table) {
         State::Mounted => bail!("'{}' is already connected", c.name),
@@ -365,6 +370,12 @@ pub fn connect(
     ensure_host_trusted(c, &store.paths.meta, confirm)?;
 
     let mp = store.ensure_mount_point(&c.name)?;
+    if use_rclone {
+        crate::rclone::connect(store, c, &mp, opts.mode)?;
+        log_event(store, &format!("connect {} mode={} engine=rclone", c.name, opts.mode.label()));
+        crate::state::mark_active(&store.paths, &c.name, opts.mode);
+        return Ok(mp);
+    }
     let args = build_sshfs_args(c, &mp, opts.mode);
 
     let mut cmd = Command::new(sshfs);
@@ -430,6 +441,10 @@ pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
         bail!("'{name}' is not connected");
     }
     let mps = mp.to_string_lossy().to_string();
+    // Writable rclone mounts upload in the background: don't cut them off mid-upload.
+    if !crate::rclone::wait_uploads(name, Duration::from_secs(120)) {
+        eprintln!("warning: some uploads were still running after 2 minutes");
+    }
     let quiet = |c: &mut Command| c.stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     let force_unmount = |mp: &Path| quiet(Command::new("/usr/sbin/diskutil").args(["unmount", "force"]).arg(mp));
     let ok = quiet(Command::new("/sbin/umount").arg(&mp)) || force_unmount(&mp);
@@ -457,11 +472,19 @@ pub fn disconnect_as(store: &Store, name: &str, why: &str) -> Result<()> {
             );
         }
     }
+    // rclone may still be uploading just-written files: let it finish and exit on its own.
+    for _ in 0..100 {
+        if sshfs_pids(&mp.to_string_lossy()).is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
     // A hung sshfs can outlive the unmount; make sure nothing is left behind.
     for pid in sshfs_pids(&mp.to_string_lossy()) {
         let _ = Command::new("/bin/kill").args(["-CONT", &pid.to_string()]).status();
         let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
     }
+    let _ = std::fs::remove_file(crate::rclone::rc_socket(name));
     store.remove_mount_point_if_empty(name);
     log_event(store, &format!("{why} {name}"));
     crate::state::mark_inactive(&store.paths, name);
