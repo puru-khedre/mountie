@@ -312,7 +312,7 @@ pub fn build_args(c: &Connection, mount_point: &Path, mode: Mode, fskit: bool) -
     match c.auth {
         AuthKind::Password => {
             opts.push("password_stdin".into());
-            opts.push("PreferredAuthentications=password,keyboard-interactive".into());
+            opts.push("PreferredAuthentications=password".into());
         }
         AuthKind::Key => {
             if let Some(k) = &c.key_path {
@@ -465,6 +465,14 @@ mod tests {
         assert!(a.contains("-p 2222"));
         let rw = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Rw).join(" ");
         assert!(!rw.split(&[',', ' '][..]).any(|t| t == "ro"));
+    }
+
+    #[test]
+    fn password_options_have_no_stray_commas() {
+        let a = build_sshfs_args(&conn(AuthKind::Password), Path::new("/m"), Mode::Ro);
+        let o = a.iter().position(|x| x == "-o").map(|i| a[i + 1].clone()).unwrap_or_default();
+        assert!(o.contains("PreferredAuthentications=password"), "{o}");
+        assert!(!o.contains("keyboard-interactive"));
     }
 
     #[test]
